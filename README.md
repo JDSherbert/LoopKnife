@@ -36,7 +36,6 @@
 -----------------------------------------------------------------------
 
 ## Overview
-#### 🔗 [Launch the Live Web Application Here](https://jdsherbert.github.io/LoopKnife/)
 
 **LoopKnife** is a lightweight, browser-based static interactive tool designed for sound designers and game developers to inject seamless loop points directly into audio metadata chunks. Built entirely with Vanilla JS and the Web Audio API, it provides an instantaneous, zero-install solution for prep-work before dragging assets into game engines like Unreal Engine, Unity, or Godot.
 
