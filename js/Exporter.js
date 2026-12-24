@@ -285,6 +285,7 @@ export class Exporter {
 		return chunks;
 	}
 
+	// A smpl loop's end is the last sample played, but endSample is the one after it (as LOOPEND is)
 	static buildSmplChunk(startSample, endSample) {
 		const size = 36 + 24;
 		const buffer = new ArrayBuffer(size);
@@ -305,7 +306,7 @@ export class Exporter {
 		view.setUint32(o, 0, true); o += 4;
 		view.setUint32(o, 0, true); o += 4;
 		view.setUint32(o, startSample, true); o += 4;
-		view.setUint32(o, endSample, true); o += 4;
+		view.setUint32(o, Math.max(startSample, endSample - 1), true); o += 4;
 		view.setUint32(o, 0, true); o += 4;
 		view.setUint32(o, 0, true); o += 4;
 

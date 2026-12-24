@@ -12,6 +12,9 @@ export class Importer {
 
         let loopStart = null;
         let loopEnd = null;
+        let smplEnd = null;
+        let tagStart = null;
+        let tagEnd = null;
 
         while (offset < buffer.byteLength - 8) {
             const id = String.fromCharCode(view.getUint8(offset), view.getUint8(offset+1), view.getUint8(offset+2), view.getUint8(offset+3));
@@ -24,21 +27,31 @@ export class Importer {
                 if (numLoops > 0) {
                     // Pull coordinates out of the first active hardware loop point definition block
                     loopStart = view.getUint32(dataStart + 44, true);
-                    loopEnd = view.getUint32(dataStart + 48, true);
+                    smplEnd = view.getUint32(dataStart + 48, true);
                 }
             }
             
-            // Check metadata editor ID3 text chunk if hardware loops aren't populated
-            if (id === "id3 " && loopStart === null) {
+            // Check metadata editor ID3 text chunk
+            if (id === "id3 ") {
                 const textStr = new TextDecoder().decode(bytes.subarray(dataStart, dataStart + size));
                 const matchStart = textStr.match(/LOOPSTART\x00+(\d+)/i) || textStr.match(/LOOPSTART=(\d+)/i);
                 const matchEnd = textStr.match(/LOOPEND\x00+(\d+)/i) || textStr.match(/LOOPEND=(\d+)/i);
-                if (matchStart) loopStart = parseInt(matchStart[1], 10);
-                if (matchEnd) loopEnd = parseInt(matchEnd[1], 10);
+                if (matchStart) tagStart = parseInt(matchStart[1], 10);
+                if (matchEnd) tagEnd = parseInt(matchEnd[1], 10);
             }
 
             offset = dataStart + size;
             if (size % 2 === 1) offset++; // Word alignment padding check
+        }
+
+        if (loopStart !== null) {
+            // A smpl loop's end is the last sample played, so the loop ends one after it. Older LoopKnife exports
+            // wrote the sample after in both places, so there the two match and the end is already right.
+            loopEnd = smplEnd === tagEnd ? smplEnd : smplEnd + 1;
+        } else {
+            // No hardware loop, so use the text tags
+            loopStart = tagStart;
+            loopEnd = tagEnd;
         }
 
         return { start: loopStart, end: loopEnd };

@@ -36,10 +36,11 @@ export class LoopRegion {
         return this.end;
     }
 
+    // Rounded, not floored: 15 / 44100 * 44100 comes back as 14.999..., which floor would turn into 14
     toSamples(sampleRate) {
         return {
-            start: Math.floor(this.start * sampleRate),
-            end: Math.floor(this.end * sampleRate)
+            start: Math.round(this.start * sampleRate),
+            end: Math.round(this.end * sampleRate)
         };
     }
 }
