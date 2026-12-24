@@ -40,39 +40,23 @@ export class Exporter {
 		}
 	}
 
+	// Rewrites the tags and copies every audio page across untouched, so the sound and its timing can't change.
 	static injectOggLoopTags(buffer, loopStart, loopEnd) {
 		const srcU8 = new Uint8Array(buffer);
+		const pages = this.parseOggPages(srcU8);
 
-		// Read pages and extract the Vorbis logical packets
+		// Vorbis starts with three header packets (identification, comments, setup), and audio begins on a new page
 		const packets = [];
-		let offset = 0;
 		let currentPacket = [];
+		let headerPageCount = 0;
 
-		let vorbisSerial = 0;
-		let firstPage = true;
+		while (packets.length < 3 && headerPageCount < pages.length) {
+			const page = pages[headerPageCount++];
+			let bodyOffset = 27 + page[26];
 
-		while (offset < srcU8.length) {
-			// Check for OggS magic header
-			if (srcU8[offset] !== 0x4f || srcU8[offset + 1] !== 0x67 || srcU8[offset + 2] !== 0x67 || srcU8[offset + 3] !== 0x53) {
-				break; // End of valid data stream or EOF reached
-			}
-
-			const view = new DataView(srcU8.buffer, srcU8.byteOffset + offset, 27);
-			if (firstPage) {
-				vorbisSerial = view.getUint32(14, true);
-				firstPage = false;
-			}
-
-			const segmentCount = srcU8[offset + 26];
-			const lacingValues = srcU8.subarray(offset + 27, offset + 27 + segmentCount);
-
-			let pageBodyOffset = offset + 27 + segmentCount;
-
-			for (let i = 0; i < segmentCount; i++) {
-				const len = lacingValues[i];
-				const segmentData = srcU8.subarray(pageBodyOffset, pageBodyOffset + len);
-				currentPacket.push(...segmentData);
-				pageBodyOffset += len;
+			for (const len of page.subarray(27, bodyOffset)) {
+				currentPacket.push(...page.subarray(bodyOffset, bodyOffset + len));
+				bodyOffset += len;
 
 				// If the lacing value is less than 255, it signals the end of a physical logical packet
 				if (len < 255) {
@@ -80,171 +64,144 @@ export class Exporter {
 					currentPacket = [];
 				}
 			}
-
-			offset = pageBodyOffset; // Advance to the next Ogg page boundary
 		}
 
-		if (packets.length < 2) {
-			throw new Error("Could not parse Vorbis packet streams from file.");
+		if (packets.length !== 3 || currentPacket.length > 0) {
+			throw new Error("Could not parse Vorbis header packets from file.");
 		}
 
-		// Parse and rewrite Packet Index 1 (The Comment Header)
-		const commentPacket = packets[1];
+		const serial = new DataView(pages[0].buffer).getUint32(14, true);
+		const comments = this.buildCommentPacket(packets[1], loopStart, loopEnd);
+		const headerPages = [pages[0], ...this.buildOggHeaderPages([comments, packets[2]], serial)];
+
+		// The new headers may take a different number of pages, so renumber the audio pages that follow
+		const audioPages = pages.slice(headerPageCount);
+		audioPages.forEach((page, i) => {
+			const view = new DataView(page.buffer);
+			if (view.getUint32(14, true) !== serial) return;
+			view.setUint32(18, headerPages.length + i, true);
+			this.writeOggCrc(page);
+		});
+
+		return this.concatBytes([...headerPages, ...audioPages]).buffer;
+	}
+
+	static parseOggPages(srcU8) {
+		const pages = [];
+		let offset = 0;
+
+		while (offset + 27 <= srcU8.length) {
+			// Check for OggS magic header
+			if (srcU8[offset] !== 0x4f || srcU8[offset + 1] !== 0x67 || srcU8[offset + 2] !== 0x67 || srcU8[offset + 3] !== 0x53) {
+				break; // End of valid data stream or EOF reached
+			}
+
+			const headerLen = 27 + srcU8[offset + 26];
+			let pageLen = headerLen;
+			for (const len of srcU8.subarray(offset + 27, offset + headerLen)) pageLen += len;
+
+			pages.push(srcU8.slice(offset, offset + pageLen));
+			offset += pageLen;
+		}
+
+		return pages;
+	}
+
+	static buildCommentPacket(commentPacket, loopStart, loopEnd) {
 		if (commentPacket[0] !== 0x03 || String.fromCharCode(...commentPacket.subarray(1, 7)) !== "vorbis") {
 			throw new Error("Packet index 1 is missing valid Vorbis comment markers.");
 		}
 
-		const cpView = new DataView(commentPacket.buffer, commentPacket.byteOffset, commentPacket.byteLength);
+		const view = new DataView(commentPacket.buffer);
+		const encoder = new TextEncoder();
+		const decoder = new TextDecoder();
 		let ptr = 7;
 
-		const vendorLen = cpView.getUint32(ptr, true); ptr += 4;
-		const vendorBytes = commentPacket.subarray(ptr, ptr + vendorLen); ptr += vendorLen;
+		const readBlock = () => {
+			const len = view.getUint32(ptr, true); ptr += 4;
+			const bytes = commentPacket.subarray(ptr, ptr + len); ptr += len;
+			return bytes;
+		};
 
-		const userCommentsCount = cpView.getUint32(ptr, true); ptr += 4;
-		const existingComments = [];
+		const vendor = readBlock();
+		const count = view.getUint32(ptr, true); ptr += 4;
 
-		for (let i = 0; i < userCommentsCount; i++) {
-			const commentLen = cpView.getUint32(ptr, true); ptr += 4;
-			const commentStr = new TextDecoder().decode(commentPacket.subarray(ptr, ptr + commentLen));
-			ptr += commentLen;
-
-			// Strip any pre-existing loop boundaries to avoid duplicates
-			if (!commentStr.toUpperCase().startsWith("LOOPSTART=") && !commentStr.toUpperCase().startsWith("LOOPEND=")) {
-				existingComments.push(commentStr);
-			}
+		// Strip any pre-existing loop boundaries to avoid duplicates
+		const existing = [];
+		for (let i = 0; i < count; i++) {
+			const comment = readBlock();
+			if (!/^LOOP(START|LENGTH|END)=/i.test(decoder.decode(comment))) existing.push(comment);
 		}
 
-		// Append the newly configured loop parameters
-		existingComments.push(`LOOPSTART=${loopStart}`);
-		existingComments.push(`LOOPEND=${loopEnd}`);
+		// RPG Maker reads LOOPSTART and LOOPLENGTH, and only near the start of the packet, so these go first.
+		// Other tools read LOOPEND.
+		const comments = [
+			encoder.encode(`LOOPSTART=${loopStart}`),
+			encoder.encode(`LOOPLENGTH=${loopEnd - loopStart}`),
+			encoder.encode(`LOOPEND=${loopEnd}`),
+			...existing
+		];
 
-		// Serialize mutated Comment Packet
-		const encoder = new TextEncoder();
-		let newPayloadSize = 7 + 4 + vendorBytes.length + 4;
-		const commentByteArrays = existingComments.map(c => encoder.encode(c));
-		commentByteArrays.forEach(arr => { newPayloadSize += 4 + arr.length; });
-		newPayloadSize += 1; // Framing Bit
+		const uint32 = (value) => {
+			const bytes = new Uint8Array(4);
+			new DataView(bytes.buffer).setUint32(0, value, true);
+			return bytes;
+		};
 
-		const newCommentPacket = new Uint8Array(newPayloadSize);
-		const ncpView = new DataView(newCommentPacket.buffer);
-
-		let nwPtr = 0;
-		newCommentPacket[nwPtr++] = 0x03;
-		newCommentPacket.set(encoder.encode("vorbis"), nwPtr); nwPtr += 6;
-
-		ncpView.setUint32(nwPtr, vendorBytes.length, true); nwPtr += 4;
-		newCommentPacket.set(vendorBytes, nwPtr); nwPtr += vendorBytes.length;
-
-		ncpView.setUint32(nwPtr, existingComments.length, true); nwPtr += 4;
-		for (let arr of commentByteArrays) {
-			ncpView.setUint32(nwPtr, arr.length, true); nwPtr += 4;
-			newCommentPacket.set(arr, nwPtr); nwPtr += arr.length;
-		}
-		newCommentPacket[nwPtr++] = 1; // Framing bit true
-
-		// Swap out the old packet with our newly injected array
-		packets[1] = newCommentPacket;
-
-		// Repack ALL packets back down safely into clean, uniform Ogg container pages
-		return this.rebuildOggContainer(packets, vorbisSerial, srcU8);
+		return this.concatBytes([
+			commentPacket.subarray(0, 7),
+			uint32(vendor.length), vendor,
+			uint32(comments.length), ...comments.flatMap(c => [uint32(c.length), c]),
+			new Uint8Array([1]) // Framing bit
+		]);
 	}
 
-	static rebuildOggContainer(packets, serialNumber, originalBytes) {
-		const outChunks = [];
-		let pageSequenceNumber = 0;
+	static buildOggHeaderPages(packets, serialNumber) {
+		// Every packet ends with a lacing value under 255, even when that value is 0
+		const lacing = packets.flatMap(p => [...new Array(Math.floor(p.length / 255)).fill(255), p.length % 255]);
+		const body = this.concatBytes(packets);
+		const pages = [];
+		let bodyOffset = 0;
 
-		// We will process the structural layout cleanly. 
-		// Header packets (0, 1, 2) should ideally be written onto their own descriptive startup pages.
-		for (let pIdx = 0; pIdx < packets.length; pIdx++) {
-			const packet = packets[pIdx];
-			let isHeader = pIdx < 3;
+		for (let i = 0; i < lacing.length; i += 255) {
+			const segments = lacing.slice(i, i + 255);
+			const bodyLen = segments.reduce((sum, len) => sum + len, 0);
+			const page = new Uint8Array(27 + segments.length + bodyLen);
+			const view = new DataView(page.buffer);
 
-			let packetOffset = 0;
-			let isFirstSegmentOfPacket = true;
+			page.set([0x4f, 0x67, 0x67, 0x53]); // "OggS"
+			page[5] = i > 0 && lacing[i - 1] === 255 ? 0x01 : 0; // Continues a packet from the page before
 
-			while (packetOffset < packet.length || (packet.length === 0 && packetOffset === 0)) {
-				let remaining = packet.length - packetOffset;
-				let takeSegments = Math.min(Math.ceil(remaining / 255), 255);
-				if (takeSegments === 0) takeSegments = 1; // force at least one structural chunk entry for 0-byte packets
+			// Header pages have position 0, or -1 when no packet ends on them
+			view.setBigInt64(6, segments.some(len => len < 255) ? 0n : -1n, true);
+			view.setUint32(14, serialNumber, true);
+			view.setUint32(18, pages.length + 1, true);
+			page[26] = segments.length;
+			page.set(segments, 27);
+			page.set(body.subarray(bodyOffset, bodyOffset + bodyLen), 27 + segments.length);
+			bodyOffset += bodyLen;
 
-				let bytesToPack = Math.min(remaining, takeSegments * 255);
-				const lacingValues = [];
-				let runningBytes = bytesToPack;
-
-				for (let s = 0; s < takeSegments; s++) {
-					if (runningBytes >= 255) {
-						lacingValues.push(255);
-						runningBytes -= 255;
-					} else {
-						lacingValues.push(runningBytes);
-						runningBytes = 0;
-					}
-				}
-
-				// Header type flags determination
-				let headerType = 0;
-				if (pageSequenceNumber === 0) headerType |= 0x02; // BOS (Beginning of Stream)
-				if (pIdx === packets.length - 1 && packetOffset + bytesToPack === packet.length) {
-					headerType |= 0x01; // EOS (End of Stream)
-				}
-				if (!isFirstSegmentOfPacket) {
-					headerType |= 0x01; // Continued packet segment across multiple pages
-				}
-
-				// Compute relative position information (Granule Position handling)
-				// For header pages, this field remains strictly 0. 
-				let granulePos = 0n;
-				if (!isHeader) {
-					// For production speed/safety, we grab the layout metrics from the end of the matching original raw block sequence
-					granulePos = BigInt(pageSequenceNumber * 1024); // Fallback safe increment approximation
-				}
-
-				const pageHeaderLen = 27 + lacingValues.length;
-				const pageBuffer = new ArrayBuffer(pageHeaderLen + bytesToPack);
-				const pageU8 = new Uint8Array(pageBuffer);
-				const pageView = new DataView(pageBuffer);
-
-				// Write standard explicit magic values
-				pageU8[0] = 0x4f; pageU8[1] = 0x67; pageU8[2] = 0x67; pageU8[3] = 0x53; // "OggS"
-				pageU8[4] = 0; // Stream structure version tracking flag
-				pageU8[5] = headerType;
-
-				pageView.setBigUint64(6, granulePos, true);
-				pageView.setUint32(14, serialNumber, true);
-				pageView.setUint32(18, pageSequenceNumber++, true);
-				pageView.setUint32(22, 0, true); // Zero check-field before CRC calculation passes
-				pageU8[26] = lacingValues.length;
-				pageU8.set(lacingValues, 27);
-
-				if (bytesToPack > 0) {
-					pageU8.set(packet.subarray(packetOffset, packetOffset + bytesToPack), pageHeaderLen);
-				}
-
-				// Perform CRC calculations over the finalized byte blocks
-				const crcValue = this.computeOggCrc(pageU8);
-				pageView.setUint32(22, crcValue, true);
-
-				outChunks.push(pageU8);
-				packetOffset += bytesToPack;
-				isFirstSegmentOfPacket = false;
-
-				// Stop mixing down headers once single page layout restrictions are met
-				if (isHeader) break;
-			}
+			this.writeOggCrc(page);
+			pages.push(page);
 		}
 
-		// Combine everything back down into a linear uniform buffer block
-		let totalSize = outChunks.reduce((acc, curr) => acc + curr.byteLength, 0);
-		const outBuffer = new ArrayBuffer(totalSize);
-		const outU8 = new Uint8Array(outBuffer);
+		return pages;
+	}
 
-		let writeOffset = 0;
-		for (let chunk of outChunks) {
-			outU8.set(chunk, writeOffset);
-			writeOffset += chunk.byteLength;
+	static writeOggCrc(page) {
+		const view = new DataView(page.buffer);
+		view.setUint32(22, 0, true); // The checksum is worked out with its own field at zero
+		view.setUint32(22, this.computeOggCrc(page), true);
+	}
+
+	static concatBytes(arrays) {
+		const out = new Uint8Array(arrays.reduce((sum, a) => sum + a.length, 0));
+		let offset = 0;
+		for (const a of arrays) {
+			out.set(a, offset);
+			offset += a.length;
 		}
-
-		return outBuffer;
+		return out;
 	}
 
 	static computeOggCrc(uint8Array) {

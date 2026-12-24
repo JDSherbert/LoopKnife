@@ -56,9 +56,11 @@ export class Importer {
         
         const matchStart = textDump.match(/LOOPSTART=(\d+)/i);
         const matchEnd = textDump.match(/LOOPEND=(\d+)/i);
+        const matchLength = textDump.match(/LOOPLENGTH=(\d+)/i); // RPG Maker's way: a length instead of an end
 
         if (matchStart) loopStart = parseInt(matchStart[1], 10);
         if (matchEnd) loopEnd = parseInt(matchEnd[1], 10);
+        else if (matchLength && loopStart !== null) loopEnd = loopStart + parseInt(matchLength[1], 10);
 
         return { start: loopStart, end: loopEnd };
     }

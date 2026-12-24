@@ -50,7 +50,7 @@ For most audio that needs to loop the full file, you can just import and then ex
 ## 🎯 Key Features
 * **Zero-Server Static Environment:** Drag, drop, slice, and process safely right inside your browser context—no data leaves your local machine.
 * **Precision Sample Seams:** Manipulate interactive canvas timeline boundaries or type exact millisecond/sample boundaries directly into the deck.
-* **Metadata Injection:** Automatically bakes `LOOPSTART` and `LOOPEND` meta-tags into exported container streams.
+* **Metadata Injection:** Automatically bakes loop tags into exported files: `LOOPSTART`, `LOOPLENGTH` (read by RPG Maker) and `LOOPEND` in `.ogg`, and a `smpl` chunk plus `LOOPSTART` and `LOOPEND` in `.wav`.
 
 ---
 
